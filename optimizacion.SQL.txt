@@ -1,0 +1,534 @@
+### 1. Configuración a Nivel de Servidor (`sp_configure`)
+
+Este script muestra los parámetros globales. Es vital revisar si el **Max Server Memory** está limitado (para que SQL no asfixie al Windows) y si el **Cost Threshold for Parallelism** sigue en el valor por defecto de 5 (que suele ser muy bajo para servidores modernos).
+
+```sql
+-- Ver configuraciones avanzadas del servidor
+EXEC sp_configure 'show advanced options', 1;
+RECONFIGURE;
+
+SELECT 
+    name, 
+    value, 
+    value_in_use, 
+    description,
+    optimize_it = CASE 
+        WHEN name = 'max degree of parallelism' AND value = 0 THEN 'Revisar (Depende de tus cores)'
+        WHEN name = 'cost threshold for parallelism' AND value = 5 THEN 'Aumentar (Sugerido: 50)'
+        WHEN name = 'max server memory (MB)' AND value > 2147483646 THEN 'Limitar para evitar swap'
+        ELSE 'Ok / Revisar según carga'
+    END
+FROM sys.configurations
+ORDER BY name;
+--------------------------------------------
+### 2. Salud de los Archivos y Latencia de Disco
+
+De nada sirve tunear el código si el disco está sufriendo. Este script analiza los archivos de la base de datos actual y muestra cuánto tiempo (en milisegundos) tarda el sistema en leer o escribir.
+
+> **Nota:** Latencias mayores a 20ms en datos o 5ms en logs suelen indicar problemas de hardware o saturación.
+
+```sql
+SELECT 
+    DB_NAME(database_id) AS [Database Name],
+    file_id,
+    io_stall_read_ms / NULLIF(num_of_reads, 0) AS [Avg Read Stall (ms)],
+    io_stall_write_ms / NULLIF(num_of_writes, 0) AS [Avg Write Stall (ms)],
+    CAST((sample_ms / 1000.0 / 60.0 / 60.0) AS DECIMAL(10,2)) AS [Hours Since Reset]
+FROM sys.dm_io_virtual_file_stats(DB_ID(), NULL)
+ORDER BY [Avg Read Stall (ms)] DESC;
+--------------------------------------------
+### 3. Índices Faltantes (The "Quick Win")
+
+SQL Server es muy amable y te dice exactamente qué índices cree que le faltan para correr más rápido. Este script ordena las sugerencias según el **impacto potencial** (cuánto mejoraría la consulta si el índice existiera).
+
+```sql
+SELECT 
+    gs.user_seeks * gs.avg_total_user_cost * (gs.avg_user_impact / 100.0) AS [Impacto_Estimado],
+    id.statement AS [Tabla],
+    id.equality_columns AS [Columnas_Igualdad],
+    id.inequality_columns AS [Columnas_Desigualdad],
+    id.included_columns AS [Columnas_Incluidas]
+FROM sys.dm_db_missing_index_group_stats AS gs
+INNER JOIN sys.dm_db_missing_index_groups AS ig ON gs.group_handle = ig.index_group_handle
+INNER JOIN sys.dm_db_missing_index_details AS id ON ig.index_handle = id.index_handle
+ORDER BY [Impacto_Estimado] DESC;
+--------------------------------------------
+### 4. Fragmentación de Índices
+
+Si tus índices están muy fragmentados, las lecturas son ineficientes. Este script te dice qué tablas necesitan un `REORGANIZE` (si la fragmentación es mayor al 10%) o un `REBUILD` (si es mayor al 30%).
+
+```sql
+SELECT 
+    OBJECT_NAME(ind.object_id) AS [Tabla],
+    ind.name AS [Indice],
+    indexstats.index_type_desc AS [Tipo],
+    indexstats.avg_fragmentation_in_percent AS [%_Fragmentacion],
+    indexstats.page_count AS [Total_Paginas],
+    Instruccion = CASE 
+        WHEN indexstats.avg_fragmentation_in_percent > 30 THEN 'ALTER INDEX REBUILD'
+        WHEN indexstats.avg_fragmentation_in_percent > 10 THEN 'ALTER INDEX REORGANIZE'
+        ELSE 'OK'
+    END
+FROM sys.dm_db_index_physical_stats(DB_ID(), NULL, NULL, NULL, 'SAMPLED') indexstats
+INNER JOIN sys.indexes ind ON ind.object_id = indexstats.object_id 
+    AND ind.index_id = indexstats.index_id
+WHERE indexstats.avg_fragmentation_in_percent > 5 -- Solo mostrar lo relevante
+ORDER BY indexstats.avg_fragmentation_in_percent DESC;
+==============================================
+## Script 1: Configuración general del servidor y base de datos
+
+```sql
+-- Configuración del servidor y base de datos actual
+SELECT 
+    name AS NombreBaseDatos,
+    compatibility_level AS NivelCompatibilidad,
+    state_desc AS Estado,
+    recovery_model_desc AS ModeloRecuperacion,
+    page_verify_option_desc AS VerificacionPagina,
+    user_access_desc AS AccesoUsuario,
+    is_read_only AS SoloLectura,
+    is_auto_create_stats_on AS AutoCrearEstadisticas,
+    is_auto_update_stats_on AS AutoActualizarEstadisticas,
+    is_parameterization_forced AS ParameterizacionForzada,
+    snapshot_isolation_state_desc AS SnapshotIsolation,
+    is_read_committed_snapshot_on AS ReadCommittedSnapshot
+FROM sys.databases
+WHERE database_id = DB_ID(); -- Base actual, o sacar WHERE para todas
+
+-- Configuración a nivel instancia (sp_configure)
+EXEC sp_configure 'show advanced options', 1;
+RECONFIGURE;
+EXEC sp_configure;
+```
+-----------------------------------------
+## Script 2: Parámetros de memoria y CPU que requieren optimización
+
+```sql
+-- Verificar configuración de memoria (valores subóptimos comunes)
+SELECT 
+    name AS Parametro,
+    value AS ValorActual,
+    value_in_use AS ValorEnUso,
+    minimum AS Minimo,
+    maximum AS Maximo,
+    is_dynamic AS Dinamico,
+    description AS Descripcion
+FROM sys.configurations
+WHERE name IN (
+    'min server memory (MB)',
+    'max server memory (MB)',
+    'max degree of parallelism',
+    'cost threshold for parallelism',
+    'clr enabled',
+    'optimize for ad hoc workloads'
+)
+ORDER BY name;
+
+-- Análisis recomendaciones:
+-- Si max server memory = valor por defecto (2147483647) → Configurar a 70-80% de RAM física
+-- Si min server memory = 0 → Considerar aumentar para evitar presión de memoria
+-- Si max degree of parallelism = 0 → Considerar 2-4 según número de cores
+-- Si cost threshold for parallelism = 5 (default) → Aumentar a 20-50 para evitar paralelismo innecesario
+-- Si optimize for ad hoc workloads = 0 → Activar (1) para reducir compilación de queries ad hoc
+```
+-----------------------------------------
+## Script 3: Estadísticas y fragmentación de índices (requiere optimización)
+
+```sql
+-- Detectar índices fragmentados y estadísticas desactualizadas
+SELECT 
+    OBJECT_NAME(ips.object_id) AS Tabla,
+    i.name AS Indice,
+    ips.index_type_desc AS TipoIndice,
+    ips.avg_fragmentation_in_percent AS FragPorcentaje,
+    ips.avg_page_space_used_in_percent AS UsoPaginasPorcentaje,
+    ips.page_count AS NumeroPaginas,
+    CASE 
+        WHEN ips.avg_fragmentation_in_percent > 30 THEN 'REBUILD necesario'
+        WHEN ips.avg_fragmentation_in_percent > 5 THEN 'REORGANIZE recomendado'
+        ELSE 'OK'
+    END AS AccionRecomendada,
+    -- Verificar últimas actualizaciones de estadísticas
+    STATS_DATE(i.object_id, i.index_id) AS UltimaActualizacionStats,
+    DATEDIFF(day, STATS_DATE(i.object_id, i.index_id), GETDATE()) AS DiasSinActualizarStats
+FROM sys.dm_db_index_physical_stats(DB_ID(), NULL, NULL, NULL, 'LIMITED') ips
+JOIN sys.indexes i ON ips.object_id = i.object_id AND ips.index_id = i.index_id
+WHERE ips.avg_fragmentation_in_percent > 5  -- Frag > 5% amerita atención
+    AND ips.page_count > 1000  -- Solo índices con más de 1000 páginas
+ORDER BY ips.avg_fragmentation_in_percent DESC;
+
+-- Detectar índices faltantes (recomendaciones del motor)
+SELECT 
+    migs.avg_total_user_cost * migs.avg_user_impact * (migs.user_seeks + migs.user_scans) AS impacto,
+    migs.avg_total_user_cost,
+    migs.avg_user_impact,
+    migs.user_seeks,
+    migs.user_scans,
+    mid.statement AS Tabla,
+    EQUALITY_COLUMNS,
+    INEQUALITY_COLUMNS,
+    INCLUDED_COLUMNS,
+    'CREATE INDEX idx_' + REPLACE(REPLACE(REPLACE(mid.statement, '[', ''), ']', ''), '.', '_') + 
+    ON_CLAUSE + INCLUDED_CLAUSE AS ComandoCreacion
+FROM sys.dm_db_missing_index_groups mig
+JOIN sys.dm_db_missing_index_group_stats migs ON migs.group_handle = mig.index_group_handle
+JOIN sys.dm_db_missing_index_details mid ON mig.index_handle = mig.index_group_handle
+CROSS APPLY (
+    SELECT ' ON ' + mid.statement + ' (' + ISNULL(mid.equality_columns, '') + 
+           CASE WHEN mid.equality_columns IS NOT NULL AND mid.inequality_columns IS NOT NULL THEN ',' ELSE '' END +
+           ISNULL(mid.inequality_columns, '') + ') ' +
+           ISNULL(' INCLUDE (' + mid.included_columns + ')', '') AS On_clause,
+           ISNULL(mid.equality_columns, '') + ISNULL(mid.inequality_columns, '') AS On_Clause2,
+           ISNULL(' INCLUDE (' + mid.included_columns + ')', '') AS Included_Clause
+) ca(On_Clause, On_Clause2, Included_Clause)
+WHERE migs.avg_total_user_cost * migs.avg_user_impact * (migs.user_seeks + migs.user_scans) > 1000
+ORDER BY impacto DESC;
+```
+-----------------------------------------
+## Script 4: Configuración de archivos y crecimiento (optimización de I/O)
+
+```sql
+-- Verificar configuración de archivos de datos y log
+SELECT 
+    DB_NAME(database_id) AS BaseDatos,
+    name AS NombreLogico,
+    physical_name AS RutaArchivo,
+    type_desc AS TipoArchivo,
+    size / 128 AS TamanoMB,  -- size está en páginas de 8KB
+    CAST(FILEPROPERTY(name, 'SpaceUsed') AS INT) / 128 AS EspacioUsadoMB,
+    CASE 
+        WHEN max_size = -1 THEN 'Ilimitado'
+        WHEN max_size = 268435456 THEN 'Limitado a 2TB (SQL Express)'
+        ELSE CAST(max_size / 128 AS VARCHAR) + ' MB'
+    END AS TamañoMaximo,
+    CASE 
+        WHEN is_percent_growth = 1 THEN CAST(growth AS VARCHAR) + '%'
+        ELSE CAST(growth / 128 AS VARCHAR) + ' MB'
+    END AS Crecimiento,
+    CASE 
+        WHEN growth = 0 THEN 'CRECIMIENTO DESACTIVADO - REQUIERE ATENCIÓN'
+        WHEN is_percent_growth = 1 AND growth > 10 THEN 'Crecimiento porcentual alto (recomendar MB fijo)'
+        WHEN growth / 128 < 100 AND type_desc = 'ROWS' AND size / 128 > 10240 THEN 'Crecimiento pequeño para DB grande'
+        ELSE 'OK'
+    END AS EstadoOptimizacion
+FROM sys.master_files
+WHERE database_id = DB_ID()  -- Base actual, o sacar WHERE para todas
+ORDER BY type_desc, TamanoMB DESC;
+
+-- Recomendaciones adicionales:
+-- 1. Archivos de datos: evitar crecimiento porcentual, usar MB fijos (ej: 500-1000 MB)
+-- 2. Archivo log (.ldf): crecimiento entre 500-2000 MB fijos, no porcentual
+-- 3. Múltiples archivos de datos para tempdb (1 por núcleo CPU)
+-- 4. Separar archivos de datos y log en diferentes discos físicos
+-- 5. Configurar MAXDOP y paralelismo según hardware
+
+-- Verificar esperas que indican cuellos de botella
+SELECT TOP 10
+    wait_type AS TipoEspera,
+    wait_time_ms / 1000.0 AS TiempoEsperaSegundos,
+    waiting_tasks_count AS TareasEnEspera,
+    wait_time_ms / waiting_tasks_count AS PromedioEsperaPorTarea,
+    CASE 
+        WHEN wait_type LIKE 'PAGEIOLATCH%' THEN 'Cuello botella I/O - Revisar discos'
+        WHEN wait_type LIKE 'LCK%' THEN 'Bloqueos - Revisar queries y transacciones'
+        WHEN wait_type = 'WRITELOG' THEN 'Cuello log transaction log - Revisar disco log'
+        WHEN wait_type LIKE 'LATCH_%' THEN 'Contención memoria interna'
+        WHEN wait_type LIKE 'RESOURCE_SEMAPHORE%' THEN 'Presión de memoria - Aumentar RAM o ajustar queries'
+        ELSE 'Revisar configuración'
+    END AS AccionRecomendada
+FROM sys.dm_os_wait_stats
+WHERE wait_type NOT LIKE '%SLEEP%'
+    AND wait_type NOT LIKE '%BROKER%'
+    AND wait_type NOT LIKE '%LAZYWRITER%'
+    AND waiting_tasks_count > 1000
+ORDER BY wait_time_ms DESC;
+```
+
+## Cómo usar estos scripts:
+
+1. **Ejecutar secuencialmente** - Cada script enfoca aspectos diferentes
+2. **Intervalos regulares** - Especialmente script 3 y 4 para monitoreo continuo
+3. **Interpretar resultados** - Los scripts incluyen comentarios con valores de referencia
+4. **Pruebas antes de aplicar cambios** - Siempre en entorno no productivo primero
+
+## Valores de referencia recomendados:
+
+- **Fragmentación**: <5% óptimo, 5-30% reorganizar, >30% reconstruir
+- **Memoria**: 70-80% RAM física para SQL Server
+- **MAXDOP**: 0 (automático) o número de núcleos, máximo 8-16
+- **Crecimiento archivos**: MB fijos, nunca porcentual
+- **Optimize for ad hoc workloads**: 1 (activado)
+============================================
+**Script 1 — Configuración de la instancia**
+Consulta `sys.configurations` para los parámetros más críticos del servidor: MAXDOP, cost threshold for parallelism, memoria máxima, optimize for ad hoc workloads, compresión de backups, etc. Cada parámetro tiene su propio diagnóstico con ⚠️ si el valor es subóptimo.
+---------------------------
+
+**Script 2 — Configuración por base de datos**
+Revisa `sys.databases` para detectar problemas a nivel de cada DB: recovery model SIMPLE sin backup de log, `AUTO_SHRINK ON` (fragmenta índices), `AUTO_CLOSE ON` (overhead de reconexiones), PAGE_VERIFY distinto de CHECKSUM, y estadísticas deshabilitadas.
+---------------------------
+
+**Script 3 — Índices: faltantes y fragmentación**
+Dividido en dos partes:
+- **3A:** usa `dm_db_missing_index_*` para listar los índices que el optimizador recomienda crear, ordenados por impacto estimado, y genera el `CREATE INDEX` listo para ejecutar.
+- **3B:** usa `dm_db_index_physical_stats` para detectar fragmentación y recomienda `REBUILD` (>30%) o `REORGANIZE` (10–30%).
+---------------------------
+
+**Script 4 — Rendimiento: queries, memoria y CPU**
+Tres partes:
+- **4A:** top 15 queries más costosas por CPU acumulada desde el plan cache, con CPU promedio, lecturas lógicas y el plan de ejecución.
+- **4B:** cuánta memoria del buffer pool consume cada base de datos.
+- **4C:** Page Life Expectancy (PLE) y otros contadores clave: compilaciones, recompilaciones, lazy writes y memory grants pendientes. PLE < 300s se marca en rojo como presión de memoria.
+=============================================
+### 1. **Configuración general**
+```sql
+-- Configuración general de la instancia y base de datos
+EXEC sp_configure;
+
+-- Opciones específicas de la base de datos
+SELECT name, compatibility_level, collation_name, is_auto_create_stats_on, is_auto_update_stats_on, is_parameterization_forced
+FROM sys.databases
+WHERE name = DB_NAME();
+```
+👉 Revisa si `auto_create_stats` y `auto_update_stats` están habilitados, y el nivel de compatibilidad.
+
+---
+
+### 2. **Índices fragmentados**
+```sql
+-- Fragmentación de índices en la base actual
+SELECT 
+    dbschemas.[name] AS SchemaName,
+    dbtables.[name] AS TableName,
+    dbindexes.[name] AS IndexName,
+    indexstats.avg_fragmentation_in_percent,
+    indexstats.page_count
+FROM sys.dm_db_index_physical_stats(DB_ID(), NULL, NULL, NULL, 'LIMITED') AS indexstats
+INNER JOIN sys.tables dbtables ON dbtables.[object_id] = indexstats.[object_id]
+INNER JOIN sys.schemas dbschemas ON dbtables.[schema_id] = dbschemas.[schema_id]
+INNER JOIN sys.indexes dbindexes ON dbindexes.[object_id] = indexstats.[object_id]
+    AND indexstats.index_id = dbindexes.index_id
+WHERE indexstats.database_id = DB_ID()
+ORDER BY indexstats.avg_fragmentation_in_percent DESC;
+```
+👉 Si la fragmentación > 30% y `page_count` es alto, conviene **reconstruir** el índice.
+
+---
+
+### 3. **Estadísticas desactualizadas**
+```sql
+-- Última actualización de estadísticas
+SELECT 
+    OBJECT_NAME(s.object_id) AS TableName,
+    i.name AS IndexName,
+    s.last_updated,
+    s.rows,
+    s.rows_sampled
+FROM sys.stats AS s
+JOIN sys.indexes AS i ON s.object_id = i.object_id AND s.stats_id = i.index_id
+OUTER APPLY sys.dm_db_stats_properties(s.object_id, s.stats_id) AS sp
+WHERE s.object_id > 100
+ORDER BY s.last_updated ASC;
+```
+👉 Si `last_updated` es muy antiguo o `rows_sampled` es bajo, conviene **actualizar estadísticas**.
+
+---
+
+### 4. **Uso de memoria y CPU**
+```sql
+-- Consumo de memoria y CPU por consultas
+SELECT 
+    r.session_id,
+    r.status,
+    r.cpu_time,
+    r.total_elapsed_time,
+    r.reads,
+    r.writes,
+    r.logical_reads,
+    t.text AS QueryText
+FROM sys.dm_exec_requests r
+CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) t
+WHERE r.session_id > 50
+ORDER BY r.cpu_time DESC;
+```
+👉 Identifica consultas con alto `cpu_time` y `logical_reads`. Son candidatas a optimización (índices, reescritura de queries).
+===================================
+# 1) Configuración general de la base de datos
+
+Este script muestra configuraciones importantes que impactan rendimiento, recuperación, logging y concurrencia.
+
+```sql
+SET NOCOUNT ON;
+
+SELECT
+    d.name AS database_name,
+    d.state_desc,
+    d.recovery_model_desc,
+    d.compatibility_level,
+    d.page_verify_option_desc,
+    d.user_access_desc,
+    d.is_auto_close_on,
+    d.is_auto_shrink_on,
+    d.is_auto_create_stats_on,
+    d.is_auto_update_stats_on,
+    d.is_auto_update_stats_async_on,
+    d.snapshot_isolation_state_desc,
+    d.is_read_committed_snapshot_on,
+    d.log_reuse_wait_desc,
+    d.target_recovery_time_in_seconds,
+    d.containment_desc
+FROM sys.databases d
+WHERE d.name = DB_NAME();
+```
+
+## Qué revisar
+
+### 🚨 Problemas comunes
+
+| Parámetro         | Valor problemático         | Recomendación      |
+| ----------------- | -------------------------- | ------------------ |
+| AUTO_SHRINK       | ON                         | Deshabilitar       |
+| AUTO_CLOSE        | ON                         | Deshabilitar       |
+| PAGE_VERIFY       | NONE / TORN_PAGE_DETECTION | Usar CHECKSUM      |
+| AUTO_UPDATE_STATS | OFF                        | Activar            |
+| RECOVERY MODEL    | FULL sin backups de log    | Revisar estrategia |
+| RCSI              | OFF en OLTP concurrido     | Evaluar habilitar  |
+-----------------------------
+# 2) Tamaño de archivos, crecimiento y espacio libre
+
+Detecta crecimiento incorrecto de MDF/LDF y posible fragmentación por autogrowth.
+
+```sql
+SET NOCOUNT ON;
+
+SELECT
+    DB_NAME(database_id) AS database_name,
+    name AS logical_name,
+    type_desc,
+    physical_name,
+    size / 128 AS size_mb,
+    FILEPROPERTY(name, 'SpaceUsed') / 128 AS used_mb,
+    (size - FILEPROPERTY(name, 'SpaceUsed')) / 128 AS free_mb,
+    growth,
+    is_percent_growth,
+    max_size
+FROM sys.master_files
+WHERE database_id = DB_ID()
+ORDER BY type_desc, name;
+```
+
+## Qué revisar
+
+### 🚨 Problemas típicos
+
+| Problema                          | Impacto                                  |
+| --------------------------------- | ---------------------------------------- |
+| Growth en porcentaje              | Fragmentación y crecimiento impredecible |
+| Growth muy chico (1MB, 10MB)      | Muchos autogrowth                        |
+| Log file creciendo constantemente | Falta backup log / transacciones largas  |
+| Mucho espacio libre               | Sobreasignación                          |
+
+### ✅ Recomendado
+
+* MDF growth: 256MB–1024MB fijo
+* LDF growth: 256MB–2048MB fijo
+* Evitar `% growth`
+-----------------------------
+# 3) Estado de estadísticas e índices fragmentados
+
+Busca índices con fragmentación y estadísticas desactualizadas.
+
+```sql
+SET NOCOUNT ON;
+
+SELECT
+    OBJECT_NAME(ips.object_id) AS table_name,
+    i.name AS index_name,
+    ips.index_type_desc,
+    ips.avg_fragmentation_in_percent,
+    ips.page_count,
+    STATS_DATE(i.object_id, i.index_id) AS last_stats_update
+FROM sys.dm_db_index_physical_stats
+(
+    DB_ID(),
+    NULL,
+    NULL,
+    NULL,
+    'LIMITED'
+) ips
+INNER JOIN sys.indexes i
+    ON ips.object_id = i.object_id
+    AND ips.index_id = i.index_id
+WHERE ips.page_count > 1000
+ORDER BY ips.avg_fragmentation_in_percent DESC;
+```
+
+## Qué revisar
+
+### 🚨 Reglas generales
+
+| Fragmentación | Acción            |
+| ------------- | ----------------- |
+| 5%–30%        | REORGANIZE        |
+| >30%          | REBUILD           |
+| Stats viejas  | UPDATE STATISTICS |
+-----------------------------
+# 4) Configuración del servidor y memoria
+
+Detecta configuraciones peligrosas o subóptimas del motor SQL Server.
+
+```sql
+SET NOCOUNT ON;
+
+SELECT
+    name,
+    value,
+    value_in_use,
+    description
+FROM sys.configurations
+WHERE name IN
+(
+    'max degree of parallelism',
+    'cost threshold for parallelism',
+    'max server memory (MB)',
+    'min server memory (MB)',
+    'optimize for ad hoc workloads',
+    'backup compression default',
+    'remote admin connections'
+)
+ORDER BY name;
+```
+# Qué revisar en este script
+
+## 🚨 Problemas típicos
+
+| Configuración                     | Valor problemático                |
+| --------------------------------- | --------------------------------- |
+| MAXDOP = 0                        | Puede generar CXPACKET/CXCONSUMER |
+| Cost Threshold = 5                | Muy bajo                          |
+| optimize for ad hoc workloads = 0 | Malo en OLTP                      |
+| max server memory sin limitar     | SQL consume toda la RAM           |
+
+# Valores recomendados generales
+
+## OLTP típico
+
+| Configuración       | Recomendado |
+| ------------------- | ----------- |
+| MAXDOP              | 4–8         |
+| Cost Threshold      | 50          |
+| Optimize for ad hoc | 1           |
+| Backup compression  | 1           |
+
+Script rápido de salud general
+
+```sql
+SELECT
+    @@SERVERNAME AS server_name,
+    @@VERSION AS sql_version,
+    SERVERPROPERTY('Edition') AS edition,
+    SERVERPROPERTY('ProductVersion') AS product_version,
+    SERVERPROPERTY('ProductLevel') AS product_level,
+    SERVERPROPERTY('EngineEdition') AS engine_edition;
+```
+-------------------------------------
+

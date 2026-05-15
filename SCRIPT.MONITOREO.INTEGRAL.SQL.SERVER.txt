@@ -1,0 +1,113 @@
+/********************************************************************
+ 📊 SCRIPT DE MONITOREO INTEGRAL SQL SERVER
+ Autor: Franco
+ Objetivo: Estado de bases de datos, índices, estadísticas, rendimiento y procesos
+********************************************************************/
+
+-------------------------------
+-- 1. ESTADO DE BASES DE DATOS
+-------------------------------
+SELECT 
+    name AS DatabaseName,
+    state_desc AS Estado,
+    recovery_model_desc AS RecoveryModel,
+    compatibility_level AS Compatibilidad,
+    collation_name AS Collation,
+    create_date AS FechaCreacion,
+    is_auto_create_stats_on AS AutoCreateStats,
+    is_auto_update_stats_on AS AutoUpdateStats
+FROM sys.databases
+ORDER BY name;
+
+-------------------------------
+-- 2. ÍNDICES Y FRAGMENTACIÓN
+-------------------------------
+SELECT 
+    dbschemas.[name] AS SchemaName,
+    dbtables.[name] AS TableName,
+    dbindexes.[name] AS IndexName,
+    indexstats.avg_fragmentation_in_percent AS Fragmentacion,
+    indexstats.page_count AS Paginas
+FROM sys.dm_db_index_physical_stats(DB_ID(), NULL, NULL, NULL, 'LIMITED') AS indexstats
+INNER JOIN sys.tables dbtables ON dbtables.[object_id] = indexstats.[object_id]
+INNER JOIN sys.schemas dbschemas ON dbtables.[schema_id] = dbschemas.[schema_id]
+INNER JOIN sys.indexes dbindexes ON dbindexes.[object_id] = indexstats.[object_id]
+    AND indexstats.index_id = dbindexes.index_id
+WHERE indexstats.database_id = DB_ID()
+ORDER BY Fragmentacion DESC;
+
+-------------------------------
+-- 3. ESTADÍSTICAS DESACTUALIZADAS
+-------------------------------
+SELECT 
+    OBJECT_NAME(s.object_id) AS TableName,
+    i.name AS IndexName,
+    sp.last_updated AS UltimaActualizacion,
+    sp.rows AS Filas,
+    sp.rows_sampled AS FilasMuestreadas
+FROM sys.stats AS s
+JOIN sys.indexes AS i ON s.object_id = i.object_id AND s.stats_id = i.index_id
+OUTER APPLY sys.dm_db_stats_properties(s.object_id, s.stats_id) AS sp
+WHERE s.object_id > 100
+ORDER BY UltimaActualizacion ASC;
+
+-------------------------------
+-- 4. RENDIMIENTO DEL MOTOR (CPU/MEMORIA)
+-------------------------------
+SELECT 
+    r.session_id,
+    r.status,
+    r.cpu_time AS CPUms,
+    r.total_elapsed_time AS TiempoTotalms,
+    r.reads AS Lecturas,
+    r.writes AS Escrituras,
+    r.logical_reads AS LecturasLogicas,
+    t.text AS QueryText
+FROM sys.dm_exec_requests r
+CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) t
+WHERE r.session_id > 50
+ORDER BY r.cpu_time DESC;
+
+-------------------------------
+-- 5. PROCESOS ACTIVOS Y BLOQUEOS
+-------------------------------
+SELECT 
+    r.session_id,
+    r.status,
+    r.blocking_session_id AS BloqueadoPor,
+    r.wait_type,
+    r.wait_time,
+    r.wait_resource,
+    r.cpu_time,
+    r.total_elapsed_time,
+    s.host_name,
+    s.program_name,
+    s.login_name,
+    t.text AS QueryText
+FROM sys.dm_exec_requests r
+JOIN sys.dm_exec_sessions s ON r.session_id = s.session_id
+CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) t
+WHERE r.session_id > 50
+ORDER BY r.blocking_session_id DESC;
+
+-------------------------------
+-- 6. USO DE MEMORIA DEL SERVIDOR
+-------------------------------
+SELECT 
+    physical_memory_in_use_kb/1024 AS MemoriaEnUso_MB,
+    locked_page_allocations_kb/1024 AS PaginasBloqueadas_MB,
+    total_virtual_address_space_kb/1024 AS EspacioVirtual_MB,
+    process_physical_memory_low AS MemoriaBaja,
+    process_virtual_memory_low AS MemoriaVirtualBaja
+FROM sys.dm_os_process_memory;
+
+-------------------------------
+-- 7. INFORME DE ESPACIO EN DISCOS
+-------------------------------
+SELECT 
+    volume_mount_point AS PuntoMontaje,
+    total_bytes/1024/1024/1024 AS TotalGB,
+    available_bytes/1024/1024/1024 AS DisponibleGB
+FROM sys.master_files AS f
+CROSS APPLY sys.dm_os_volume_stats(f.database_id, f.file_id)
+GROUP BY volume_mount_point, total_bytes, available_bytes;
